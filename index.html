@@ -73,16 +73,32 @@ async function load(p){
   if(busy||Date.now()-asked<20000||(center&&dist(p,center)<300))return;
   busy=true;asked=Date.now();
   const q=`[out:json][timeout:15];way(around:600,${p.lat},${p.lon})[highway~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service)(_link)?$"];out tags geom;`;
-  try{
-    const r=await fetch('https://overpass-api.de/api/interpreter',{method:'POST',body:new URLSearchParams({data:q}),signal:AbortSignal.timeout(18000)});
-    if(!r.ok)throw 0;
-    roads=(await r.json()).elements;center=p;note='';
-  }catch(e){note='Карта недоступна: выберите ограничение вручную'}
+  const servers=['https://overpass-api.de/api/interpreter','https://maps.mail.ru/osm/tools/overpass/api/interpreter','https://overpass.private.coffee/api/interpreter'];
+  // Все серверы опрашиваются сразу: первый ответ идёт в работу, более полный его заменяет
+  let top=-1;
+  await Promise.all(servers.map(async url=>{
+    const ac=new AbortController(),timer=setTimeout(()=>ac.abort(),9000);
+    try{
+      const r=await fetch(url,{method:'POST',body:new URLSearchParams({data:q}),signal:ac.signal});
+      const j=await r.json();
+      if(r.ok&&!j.remark){
+        const n=j.elements.filter(w=>tagged(w,false)||tagged(w,true)).length;
+        if(n>top){top=n;roads=j.elements;center=p;note=''}
+      }
+    }catch(e){}
+    clearTimeout(timer);
+  }));
+  if(top<0)note='Карта недоступна: выберите ограничение вручную';
   busy=false;
 }
 
+function tagged(w,back){
+  const t=w.tags;
+  return parse(t[back?'maxspeed:backward':'maxspeed:forward'])||parse(t.maxspeed)||parse(t['maxspeed:type'])||parse(t['source:maxspeed']);
+}
+
 function match(p,head){
-  let best=35,found=0;
+  let best=35,way=null,dir=false;
   const k=111320,kx=k*Math.cos(p.lat*Math.PI/180);
   for(const w of roads){
     const g=w.geometry;
@@ -97,14 +113,12 @@ function match(p,head){
         if(Math.min(d,180-d)>35)score+=40;
       }
       if(score<best){
-        best=score;
-        const tg=w.tags;
-        found=parse(tg[back?'maxspeed:backward':'maxspeed:forward']||tg.maxspeed||tg['maxspeed:type'])
-          ||(tg.highway==='living_street'?20:0);
+        best=score;way=w;dir=back;
       }
     }
   }
-  return found;
+  if(!way)return 0;
+  return tagged(way,dir)||(way.tags.highway==='living_street'?20:0);
 }
 
 function onPos(pos){
