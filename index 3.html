@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Спидометр</title>
+<style>
+*{box-sizing:border-box;margin:0}
+html,body{height:100%}
+body{background:#1c2430;color:#fff;font-family:"Arial Narrow",Roboto,system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:space-between;text-align:center;padding:max(12px,env(safe-area-inset-top)) 12px max(12px,env(safe-area-inset-bottom))}
+body.green{background:#0a7d3b}
+body.yellow{background:#ffcc00;color:#111}
+body.red,body.over{background:#d0101c}
+body.over{animation:blink 1s steps(1) infinite}
+@keyframes blink{50%{background:#3a0005}}
+#speed{font-size:min(52vw,48vh);font-weight:700;line-height:.95;font-variant-numeric:tabular-nums}
+#sign{width:min(34vw,22vh);aspect-ratio:1;border-radius:50%;background:#fff;color:#111;border:min(3.5vw,2.3vh) solid #e30613;display:flex;align-items:center;justify-content:center;font-size:min(13vw,8.5vh);font-weight:700}
+#info{font-size:16px;min-height:2.6em}
+#btns{flex-shrink:0;display:flex;flex-wrap:wrap;gap:6px;justify-content:center}
+button{font:inherit;font-size:18px;padding:10px 14px;border:0;border-radius:8px;background:#0007;color:#fff}
+button.on{background:#fff;color:#111}
+#start{font-size:24px;background:#fff;color:#111}
+@media(orientation:landscape){button{font-size:15px;padding:6px 9px}#start{font-size:18px}#speed{font-size:min(36vw,46vh)}#sign{position:fixed;right:16px;top:16px}}
+</style>
+</head>
+<body>
+<div id="sign">?</div>
+<div><div id="speed">--</div><div>км/ч</div></div>
+<div id="info">Нажмите «Старт» и разрешите геолокацию</div>
+<button id="start">Старт</button>
+<button id="save" hidden></button>
+<div id="btns"></div>
+<script>
+const $=id=>document.getElementById(id);
+let manual=0,auto=0,speed=null,prev=null,last=0,roads=[],center=null,asked=0,busy=false,note='',here=null,prevId=0,pos0=null,head0=null,timer0=0,fixes={};
+try{fixes=JSON.parse(localStorage.getItem('fixes'))||{}}catch(e){}
+
+function dist(a,b){const k=111320;return Math.hypot((a.lat-b.lat)*k,(a.lon-b.lon)*k*Math.cos(a.lat*Math.PI/180))}
+
+[0,20,30,40,50,60,70,80,90,100,110].forEach(v=>{
+  const b=document.createElement('button');
+  b.textContent=v||'Авто';
+  if(!v)b.className='on';
+  b.onclick=()=>{manual=v;document.querySelectorAll('#btns button').forEach(x=>x.className=x===b?'on':'');draw()};
+  $('btns').append(b);
+});
+
+function draw(){
+  const lim=manual||auto, fresh=Date.now()-last<10000;
+  const v=fresh&&speed!==null?Math.round(speed):null;
+  $('speed').textContent=v===null?'--':v;
+  $('sign').textContent=lim||'?';
+  let c='';
+  if(v!==null&&lim){
+    if(v>lim+20)c='over';
+    else if(v>=lim+15)c='red';
+    else if(v>lim)c='yellow';
+    else c='green';
+  }
+  const fixed=here&&fixes[here.id];
+  $('save').hidden=!(here&&fresh&&v<5&&(manual||fixed));
+  $('save').textContent=manual?'Запомнить '+manual+' для этой улицы':'Забыть поправку';
+  if(document.body.className!==c)document.body.className=c;
+  if(last)$('info').textContent=!fresh?'Нет сигнала GPS':
+    manual?'Ограничение задано вручную':
+    auto?((here&&here.tags.name||'Дорога')+(here&&fixes[here.id]?': ваша поправка':': по карте OSM')):
+    (note||'Ограничение неизвестно: выберите вручную');
+}
+
+function parse(s){
+  if(!s)return 0;
+  const n={'RU:urban':60,'RU:rural':90,'RU:motorway':110,'RU:living_street':20}[s];
+  const z=/zone:?(\d+)/.exec(s);
+  return n||(z?+z[1]:parseInt(s,10))||0;
+}
+
+async function load(p){
+  if(busy||Date.now()-asked<20000||(center&&dist(p,center)<300))return;
+  busy=true;asked=Date.now();
+  const q=`[out:json][timeout:15];way(around:600,${p.lat},${p.lon})[highway~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service)(_link)?$"];out tags geom;`;
+  const servers=['https://overpass-api.de/api/interpreter','https://maps.mail.ru/osm/tools/overpass/api/interpreter','https://overpass.private.coffee/api/interpreter'];
+  // Все серверы опрашиваются сразу: первый ответ идёт в работу, более полный его заменяет
+  let top=-1,newest='';
+  await Promise.all(servers.map(async url=>{
+    const ac=new AbortController(),timer=setTimeout(()=>ac.abort(),9000);
+    try{
+      const r=await fetch(url,{method:'POST',body:new URLSearchParams({data:q}),signal:ac.signal});
+      const j=await r.json();
+      if(r.ok&&!j.remark){
+        const n=j.elements.filter(w=>tagged(w,false)||tagged(w,true)).length;
+        const day=((j.osm3s||{}).timestamp_osm_base||'').slice(0,10);
+        if(top<0||day>newest||(day===newest&&n>top)){top=n;newest=day;roads=j.elements;center=p;note=''}
+      }
+    }catch(e){}
+    clearTimeout(timer);
+  }));
+  if(top<0)note='Карта недоступна: выберите ограничение вручную';
+  busy=false;
+  if(pos0){auto=match(pos0,head0);draw()}
+}
+
+function tagged(w,back){
+  const t=w.tags;
+  return parse(t[back?'maxspeed:backward':'maxspeed:forward'])||parse(t.maxspeed)||parse(t['maxspeed:type'])||parse(t['source:maxspeed']);
+}
+
+function match(p,head){
+  let best=35,way=null,dir=false;
+  const k=111320,kx=k*Math.cos(p.lat*Math.PI/180);
+  for(const w of roads){
+    const g=w.geometry;
+    for(let i=1;i<g.length;i++){
+      const ax=(g[i-1].lon-p.lon)*kx,ay=(g[i-1].lat-p.lat)*k;
+      const dx=(g[i].lon-p.lon)*kx-ax,dy=(g[i].lat-p.lat)*k-ay;
+      const t=Math.max(0,Math.min(1,-(ax*dx+ay*dy)/(dx*dx+dy*dy||1)));
+      let score=Math.hypot(ax+t*dx,ay+t*dy),back=false;
+      if(head!==null){
+        const d=Math.abs(((Math.atan2(dx,dy)*180/Math.PI-head)%360+540)%360-180);
+        back=d>90;
+        if(Math.min(d,180-d)>35)score+=40;
+      }
+      if(w.id===prevId)score-=6;
+      if(score<best){
+        best=score;way=w;dir=back;
+      }
+    }
+  }
+  here=way;
+  if(!way)return 0;
+  prevId=way.id;
+  if(fixes[way.id])return fixes[way.id];
+  return tagged(way,dir)||(way.tags.highway==='living_street'?20:0);
+}
+
+function onPos(pos){
+  const c=pos.coords,p={lat:c.latitude,lon:c.longitude,t:pos.timestamp};
+  if(c.accuracy>60){$('info').textContent='Слабый сигнал GPS';return}
+  if(c.speed!==null&&c.speed>=0)speed=c.speed*3.6;
+  else if(prev&&p.t-prev.t>=1000)speed=dist(p,prev)/(p.t-prev.t)*3600;
+  if(!prev||p.t-prev.t>=1000)prev=p;
+  if(speed!==null&&speed<3)speed=0;
+  last=Date.now();
+  load(p);
+  const head=speed>10&&c.heading!==null&&!isNaN(c.heading)?c.heading:null;
+  pos0=p;head0=head;
+  auto=match(p,head);
+  draw();
+}
+
+$('save').onclick=()=>{
+  if(!here)return;
+  const name=here.tags.name, at=here.geometry[0];
+  for(const w of roads){
+    if(w.id!==here.id&&!(name&&w.tags.name===name&&w.geometry.some(g=>dist(at,g)<200)))continue;
+    if(manual)fixes[w.id]=manual;else delete fixes[w.id];
+  }
+  try{localStorage.setItem('fixes',JSON.stringify(fixes))}catch(e){}
+  auto=fixes[here.id]||tagged(here,false);
+  document.querySelector('#btns button').click();
+};
+
+async function awake(){try{await navigator.wakeLock.request('screen')}catch(e){}}
+
+$('start').onclick=()=>{
+  if(!navigator.geolocation){$('info').textContent='Геолокация не поддерживается';return}
+  $('start').hidden=true;$('info').textContent='Ищу спутники…';
+  awake();
+  const watch=navigator.geolocation.watchPosition(onPos,e=>{
+    if(e.code===1){navigator.geolocation.clearWatch(watch);clearInterval(timer0);$('start').hidden=false}
+    $('info').textContent=e.code===1?'Разрешите геолокацию в настройках браузера':'Нет сигнала GPS';
+  },{enableHighAccuracy:true,maximumAge:0});
+  timer0=setInterval(draw,1000);
+};
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&$('start').hidden)awake()});
+</script>
+</body>
+</html>
